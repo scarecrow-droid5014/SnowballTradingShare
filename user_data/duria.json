@@ -1,7 +1,7 @@
 {
   "username": "duria",
   "pin_hash": "fd68fcf88c30b4df82ec214bb6b559ede1a5d47f3b1f751524177b998bb6bbdd",
-  "updated_at": "2026-11-18 10:40:05",
+  "updated_at": "2026-12-12 10:01:27",
   "cfg": {
     "sd": "2026-11-13",
     "sh": 0,
@@ -32,6 +32,12 @@
       "shares": 1,
       "cash_krw": 1,
       "cash_usd": 623.62,
+      "action": "auto"
+    },
+    "2026-12-10": {
+      "shares": 2,
+      "cash_krw": 100001,
+      "cash_usd": 522.43,
       "action": "auto"
     }
   }
