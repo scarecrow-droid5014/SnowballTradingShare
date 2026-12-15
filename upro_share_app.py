@@ -1,6 +1,9 @@
 import base64
 import datetime
 import hashlib
+import hmac
+import os
+import time
 import json
 import re
 import numpy as np
@@ -44,14 +47,83 @@ def sanitize_username(username: str) -> str:
     return cleaned[:30]
 
 
+PIN_ITERATIONS = 600_000
+AUTO_LOGIN_TTL = 30 * 24 * 60 * 60
+
+
+def is_legacy_pin_hash(stored_hash: str) -> bool:
+    return isinstance(stored_hash, str) and re.fullmatch(r"[0-9a-f]{64}", stored_hash) is not None
+
+
 def hash_pin(pin: str) -> str:
-    return hashlib.sha256(pin.strip().encode("utf-8")).hexdigest()
+    salt = os.urandom(16)
+    digest = hashlib.pbkdf2_hmac("sha256", pin.strip().encode("utf-8"), salt, PIN_ITERATIONS)
+    return f"{salt.hex()}:{digest.hex()}"
+
+
+def verify_pin(pin: str, stored_hash: str) -> bool:
+    if not isinstance(stored_hash, str):
+        return False
+    if is_legacy_pin_hash(stored_hash):
+        return hmac.compare_digest(hashlib.sha256(pin.strip().encode("utf-8")).hexdigest(), stored_hash)
+    if not re.fullmatch(r"[0-9a-f]{32}:[0-9a-f]{64}", stored_hash):
+        return False
+    salt, expected = stored_hash.split(":")
+    digest = hashlib.pbkdf2_hmac("sha256", pin.strip().encode("utf-8"), bytes.fromhex(salt), PIN_ITERATIONS)
+    return hmac.compare_digest(digest.hex(), expected)
+
+
+def auto_login_secret():
+    # Separate signing secret preferred; domain-separated fallback preserves deployment compatibility.
+    secret = st.secrets.get("AUTO_LOGIN_SECRET", "") or get_github_config()[0]
+    return hashlib.sha256(("snowball-share-auto-v2:" + str(secret)).encode()).digest() if secret else None
+
+
+def sign_auto_token(username: str, pin_hash: str, expires: int) -> str:
+    secret = auto_login_secret()
+    if not secret:
+        return ""
+    message = json.dumps([username, pin_hash, expires], ensure_ascii=False, separators=(",", ":"))
+    return hmac.new(secret, message.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def make_auto_token(username: str, pin_hash: str) -> str:
-    """닉네임과 PIN 해시로 고정 자동로그인 인증키(16자리) 생성"""
-    raw = f"{username}:{pin_hash}:snowball_auto_v1".encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()[:16]
+    expires = int(time.time()) + AUTO_LOGIN_TTL
+    signature = sign_auto_token(username, pin_hash, expires)
+    return f"v2.{expires}.{signature}" if signature else ""
+
+
+def verify_auto_token(username: str, pin_hash: str, token: str) -> bool:
+    if is_legacy_pin_hash(pin_hash) or not re.fullmatch(r"v2\.[0-9]{1,12}\.[0-9a-f]{64}", token):
+        return False
+    _, expires_text, signature = token.split(".")
+    expires = int(expires_text)
+    now = int(time.time())
+    if not now < expires <= now + AUTO_LOGIN_TTL:
+        return False
+    expected = sign_auto_token(username, pin_hash, expires)
+    return bool(expected) and hmac.compare_digest(expected, signature)
+
+
+def migrate_pin(username: str, existing_data: dict, sha: str, new_hash: str):
+    # Update only the PIN field, preserving every existing investment field.
+    token, repo = get_github_config()
+    if not token or not sha:
+        return None, "인증 전환에 필요한 저장소 정보가 없습니다."
+    payload = dict(existing_data)
+    payload["pin_hash"] = new_hash
+    url = f"https://api.github.com/repos/{repo}/contents/user_data/{sanitize_username(username)}.json"
+    body = {"message": "Upgrade PIN hash", "sha": sha,
+            "content": base64.b64encode(json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")).decode("utf-8")}
+    try:
+        response = requests.put(url, headers={"Authorization": f"token {token}", "Accept": "application/vnd.github.v3+json"}, json=body, timeout=10)
+        if response.status_code == 200:
+            new_sha = response.json().get("content", {}).get("sha")
+            if new_sha:
+                return new_sha, None
+    except (requests.RequestException, ValueError):
+        pass
+    return None, "인증 전환을 저장하지 못했습니다. 기존 데이터는 덮어쓰지 않았습니다. 다시 로그인해 주세요."
 
 
 def load_user_from_github(username: str):
@@ -93,8 +165,8 @@ def save_user_to_github(username: str, pin_hash: str, cfg: dict, overrides: dict
 
     if not sha:
         check_res = requests.get(url, headers=headers, timeout=10)
-        if check_res.status_code == 200:
-            sha = check_res.json().get("sha")
+        if check_res.status_code != 404:
+            return None, "계정이 이미 존재하거나 조회에 실패했습니다. 다시 로그인해 주세요."
 
     payload_obj = {
         "username": safe_user,
@@ -118,15 +190,8 @@ def save_user_to_github(username: str, pin_hash: str, cfg: dict, overrides: dict
     if put_res.status_code in (200, 201):
         new_sha = put_res.json().get("content", {}).get("sha")
         return new_sha, None
-    elif put_res.status_code == 409:
-        check_res = requests.get(url, headers=headers, timeout=10)
-        if check_res.status_code == 200:
-            latest_sha = check_res.json().get("sha")
-            body["sha"] = latest_sha
-            retry_res = requests.put(url, headers=headers, json=body, timeout=10)
-            if retry_res.status_code in (200, 201):
-                return retry_res.json().get("content", {}).get("sha"), None
-        return sha, f"GitHub 저장 충돌 오류 ({put_res.status_code}): 다시 시도해 주세요."
+    elif put_res.status_code in (409, 422):
+        return sha, "저장 충돌: 다시 로그인해 주세요."
     else:
         return sha, f"GitHub 저장 실패 ({put_res.status_code}): {put_res.text}"
 
@@ -645,7 +710,7 @@ if not st.session_state.logged_user and qp_user and qp_key:
         existing_data, sha, err = load_user_from_github(safe_u)
         if existing_data and not err:
             stored_hash = existing_data.get("pin_hash", "")
-            if make_auto_token(safe_u, stored_hash) == qp_key:
+            if verify_auto_token(safe_u, stored_hash, qp_key):
                 merged = DEFAULT_CFG.copy()
                 merged.update(existing_data.get("cfg", {}))
                 st.session_state.logged_user = safe_u
@@ -653,6 +718,8 @@ if not st.session_state.logged_user and qp_user and qp_key:
                 st.session_state.file_sha = sha
                 st.session_state.saved_cfg = merged
                 st.session_state.manual_overrides = existing_data.get("overrides", {})
+    if not st.session_state.logged_user:
+        st.query_params.clear()
 
 # --- 상단 내 계좌 불러오기 / 로그인 바 ---
 if not st.session_state.logged_user:
@@ -662,7 +729,7 @@ if not st.session_state.logged_user:
             lc1, lc2 = st.columns(2)
             in_user = lc1.text_input("닉네임 (영문/한글/숫자)", placeholder="예: lucas")
             in_pin = lc2.text_input("비밀번호 (PIN)", type="password", placeholder="4자리 이상")
-            remember_me = st.checkbox("📱 이 기기에서 자동 로그인 유지 (홈 화면 추가/북마크용)", value=True)
+            remember_me = st.checkbox("📱 이 기기에서 자동 로그인 유지 (홈 화면 추가/북마크용)", value=True, help="자동 로그인 링크는 30일 동안 유효합니다. 이전 링크는 PIN을 다시 입력해야 합니다.")
             login_btn = st.form_submit_button("📂 불러오기 / 새 계좌 시작", use_container_width=True)
 
             if login_btn:
@@ -670,14 +737,21 @@ if not st.session_state.logged_user:
                 if not safe_u or len(in_pin.strip()) < 4:
                     st.warning("닉네임과 4자리 이상의 비밀번호(PIN)를 입력해 주세요.")
                 else:
-                    p_hash = hash_pin(in_pin)
                     existing_data, sha, err = load_user_from_github(safe_u)
                     if err:
                         st.error(err)
                     elif existing_data is not None:
-                        if existing_data.get("pin_hash") != p_hash:
+                        stored_hash = existing_data.get("pin_hash", "")
+                        if not verify_pin(in_pin, stored_hash):
                             st.error("비밀번호(PIN)가 일치하지 않습니다.")
                         else:
+                            p_hash = stored_hash
+                            if is_legacy_pin_hash(stored_hash):
+                                p_hash = hash_pin(in_pin)
+                                sha, migration_error = migrate_pin(safe_u, existing_data, sha, p_hash)
+                                if migration_error:
+                                    st.error(migration_error)
+                                    st.stop()
                             merged = DEFAULT_CFG.copy()
                             merged.update(existing_data.get("cfg", {}))
                             st.session_state.logged_user = safe_u
@@ -690,6 +764,7 @@ if not st.session_state.logged_user:
                                 st.query_params["k"] = make_auto_token(safe_u, p_hash)
                             st.rerun()
                     else:
+                        p_hash = hash_pin(in_pin)
                         new_sha, save_err = save_user_to_github(safe_u, p_hash, DEFAULT_CFG.copy(), {}, None)
                         if save_err:
                             st.error(save_err)
